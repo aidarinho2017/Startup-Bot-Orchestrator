@@ -11,12 +11,14 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.pool import NullPool
 
 from app.config import get_settings
 
@@ -24,10 +26,27 @@ _engine: AsyncEngine | None = None
 _sessionmaker: async_sessionmaker[AsyncSession] | None = None
 
 
+def _database_url_for_engine(raw_url: str, *, prod: bool) -> URL:
+    if raw_url.startswith("postgresql://"):
+        raw_url = raw_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    url = make_url(raw_url)
+    if prod and url.drivername == "postgresql+asyncpg":
+        url = url.update_query_dict({"prepared_statement_cache_size": "0"})
+    return url
+
+
 def get_engine() -> AsyncEngine:
     global _engine
     if _engine is None:
-        _engine = create_async_engine(get_settings().database_url, pool_pre_ping=True)
+        settings = get_settings()
+        kwargs: dict = {"pool_pre_ping": True}
+        if settings.app_env == "prod":
+            kwargs["poolclass"] = NullPool
+            kwargs["connect_args"] = {"statement_cache_size": 0}
+        url = _database_url_for_engine(
+            settings.database_url, prod=settings.app_env == "prod"
+        )
+        _engine = create_async_engine(url, **kwargs)
     return _engine
 
 

@@ -13,11 +13,16 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from alembic import context
 
 from app.config import get_settings
+from app.db.engine import _database_url_for_engine
 from app.db.base import Base
 from app.db import models  # noqa: F401  (import registers models on Base.metadata)
 
 config = context.config
-config.set_main_option("sqlalchemy.url", get_settings().database_url)
+settings = get_settings()
+database_url = _database_url_for_engine(
+    settings.database_url, prod=settings.app_env == "prod"
+)
+config.set_main_option("sqlalchemy.url", database_url.render_as_string(hide_password=False))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
@@ -44,10 +49,14 @@ def do_run_migrations(connection) -> None:
 
 
 async def run_async_migrations() -> None:
+    kwargs = {}
+    if settings.app_env == "prod":
+        kwargs["connect_args"] = {"statement_cache_size": 0}
     connectable = async_engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        **kwargs,
     )
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)

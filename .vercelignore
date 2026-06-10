@@ -1,0 +1,9 @@
+.env
+.env.local
+.env.production
+.env.development
+.venv
+__pycache__
+.pytest_cache
+tests
+vladimirpopov-92cd1-export.json

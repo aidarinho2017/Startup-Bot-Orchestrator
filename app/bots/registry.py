@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.bots.admin_handlers import admin_router
 from app.bots.middlewares import DbSessionMiddleware, LanguageMiddleware
 from app.bots.public_handlers import public_router
+from app.bots.storage import DatabaseStorage
 from app.config import Settings
 from app.enums import Language
 
@@ -42,8 +43,11 @@ class BotRegistry:
         self.public_dp.update.middleware(LanguageMiddleware(bot_id_to_language))
         self.public_dp.include_router(public_router)
 
-        # Dedicated dispatcher + storage for the admin bot.
-        self.admin_dp = Dispatcher(storage=MemoryStorage())
+        # Dedicated dispatcher + persistent storage for the admin bot in prod.
+        admin_storage = (
+            DatabaseStorage() if settings.app_env == "prod" else MemoryStorage()
+        )
+        self.admin_dp = Dispatcher(storage=admin_storage)
         self.admin_dp.update.middleware(DbSessionMiddleware(sessionmaker))
         self.admin_dp.include_router(admin_router)
         self.admin_dp["registry"] = self  # injected into admin handlers
@@ -82,6 +86,10 @@ class BotRegistry:
                 logger.warning("Failed to delete webhook for a bot", exc_info=True)
 
     async def close(self) -> None:
+        try:
+            await self.admin_dp.storage.close()
+        except Exception:
+            logger.warning("Failed to close admin FSM storage", exc_info=True)
         for bot in self.all_bots():
             try:
                 await bot.session.close()

@@ -7,9 +7,7 @@ within the content cache TTL, no restart needed.
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import time
 from typing import TYPE_CHECKING
 
 from aiogram import Bot, F, Router
@@ -24,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.db.models import Content, Link
 from app.enums import Audience, Language
+from app.services import admin_sessions
 from app.services import broadcast
 from app.services import content as content_service
 from app.services import users
@@ -34,9 +33,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 admin_router = Router(name="admin")
-
-# Keep strong references to in-flight broadcast tasks so they aren't GC'd.
-_background_tasks: set[asyncio.Task] = set()
 
 CONTENT_LABELS = {
     "welcome_text": "Приветствие /start",
@@ -63,18 +59,13 @@ class IsAdmin(BaseFilter):
 admin_router.message.filter(IsAdmin())
 admin_router.callback_query.filter(IsAdmin())
 
-# admin_id -> session expiry (monotonic seconds)
-_authenticated: dict[int, float] = {}
+async def _is_authed(session: AsyncSession, user_id: int) -> bool:
+    return await admin_sessions.is_authenticated(session, user_id)
 
 
-def _is_authed(user_id: int) -> bool:
-    expiry = _authenticated.get(user_id)
-    return expiry is not None and expiry > time.monotonic()
-
-
-def _mark_authed(user_id: int) -> None:
-    ttl = get_settings().admin_session_ttl_min * 60
-    _authenticated[user_id] = time.monotonic() + ttl
+async def _mark_authed(session: AsyncSession, user_id: int) -> None:
+    ttl = get_settings().admin_session_ttl_min
+    await admin_sessions.mark_authenticated(session, user_id, ttl_minutes=ttl)
 
 
 class AuthGate(StatesGroup):
@@ -95,9 +86,11 @@ class EditLink(StatesGroup):
     waiting_value = State()
 
 
-async def _require_auth(event: Message | CallbackQuery, state: FSMContext) -> bool:
+async def _require_auth(
+    event: Message | CallbackQuery, state: FSMContext, session: AsyncSession
+) -> bool:
     """Return True if authed; otherwise prompt for the password and return False."""
-    if _is_authed(event.from_user.id):
+    if await _is_authed(session, event.from_user.id):
         return True
     await state.clear()
     await state.set_state(AuthGate.waiting_password)
@@ -177,8 +170,10 @@ async def _edit_or_send(event: CallbackQuery, text: str, markup=None) -> None:
 # Auth flow
 # --------------------------------------------------------------------------- #
 @admin_router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext) -> None:
-    if _is_authed(message.from_user.id):
+async def cmd_start(
+    message: Message, state: FSMContext, session: AsyncSession
+) -> None:
+    if await _is_authed(session, message.from_user.id):
         await state.clear()
         await message.answer("Главное меню:", reply_markup=main_menu_kb())
     else:
@@ -188,9 +183,11 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 
 
 @admin_router.message(AuthGate.waiting_password)
-async def process_password(message: Message, state: FSMContext) -> None:
+async def process_password(
+    message: Message, state: FSMContext, session: AsyncSession
+) -> None:
     if (message.text or "") == get_settings().admin_password:
-        _mark_authed(message.from_user.id)
+        await _mark_authed(session, message.from_user.id)
         await state.clear()
         await message.answer("✅ Доступ разрешён.\n\nГлавное меню:", reply_markup=main_menu_kb())
     else:
@@ -198,8 +195,10 @@ async def process_password(message: Message, state: FSMContext) -> None:
 
 
 @admin_router.callback_query(F.data == "menu:home")
-async def cb_home(cb: CallbackQuery, state: FSMContext) -> None:
-    if not await _require_auth(cb, state):
+async def cb_home(
+    cb: CallbackQuery, state: FSMContext, session: AsyncSession
+) -> None:
+    if not await _require_auth(cb, state, session):
         return
     await state.clear()
     await _edit_or_send(cb, "Главное меню:", main_menu_kb())
@@ -211,7 +210,7 @@ async def cb_home(cb: CallbackQuery, state: FSMContext) -> None:
 # --------------------------------------------------------------------------- #
 @admin_router.callback_query(F.data == "menu:stats")
 async def cb_stats(cb: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
-    if not await _require_auth(cb, state):
+    if not await _require_auth(cb, state, session):
         return
     stats = await users.get_stats(session)
     by_lang = stats["by_language"]
@@ -231,8 +230,10 @@ async def cb_stats(cb: CallbackQuery, state: FSMContext, session: AsyncSession) 
 # Broadcast
 # --------------------------------------------------------------------------- #
 @admin_router.callback_query(F.data == "menu:broadcast")
-async def cb_broadcast(cb: CallbackQuery, state: FSMContext) -> None:
-    if not await _require_auth(cb, state):
+async def cb_broadcast(
+    cb: CallbackQuery, state: FSMContext, session: AsyncSession
+) -> None:
+    if not await _require_auth(cb, state, session):
         return
     await state.clear()
     await _edit_or_send(cb, "📣 Выберите аудиторию рассылки:", audience_kb())
@@ -240,8 +241,13 @@ async def cb_broadcast(cb: CallbackQuery, state: FSMContext) -> None:
 
 
 @admin_router.callback_query(F.data.startswith("bc:aud:"))
-async def cb_audience(cb: CallbackQuery, state: FSMContext, registry: "BotRegistry") -> None:
-    if not await _require_auth(cb, state):
+async def cb_audience(
+    cb: CallbackQuery,
+    state: FSMContext,
+    session: AsyncSession,
+    registry: "BotRegistry",
+) -> None:
+    if not await _require_auth(cb, state, session):
         return
     audience = Audience(cb.data.split(":")[2])
     await state.update_data(audience=audience.value)
@@ -258,8 +264,10 @@ async def cb_audience(cb: CallbackQuery, state: FSMContext, registry: "BotRegist
 
 
 @admin_router.message(BroadcastFlow.waiting_text)
-async def bc_receive_text(message: Message, state: FSMContext) -> None:
-    if not await _require_auth(message, state):
+async def bc_receive_text(
+    message: Message, state: FSMContext, session: AsyncSession
+) -> None:
+    if not await _require_auth(message, state, session):
         return
     text = message.text or ""
     if not text.strip():
@@ -278,7 +286,7 @@ async def bc_receive_text(message: Message, state: FSMContext) -> None:
 async def bc_receive_limit(
     message: Message, state: FSMContext, session: AsyncSession, registry: "BotRegistry"
 ) -> None:
-    if not await _require_auth(message, state):
+    if not await _require_auth(message, state, session):
         return
 
     limit_per_language = _parse_broadcast_limit(message.text)
@@ -330,12 +338,16 @@ async def bc_receive_limit(
 
 
 @admin_router.callback_query(F.data == "bc:test", BroadcastFlow.confirm)
-async def cb_bc_test(cb: CallbackQuery, state: FSMContext, bot: Bot) -> None:
-    if not await _require_auth(cb, state):
+async def cb_bc_test(
+    cb: CallbackQuery, state: FSMContext, session: AsyncSession, bot: Bot
+) -> None:
+    if not await _require_auth(cb, state, session):
         return
     data = await state.get_data()
     try:
-        await bot.send_message(cb.from_user.id, data.get("text", ""), disable_web_page_preview=True)
+        await bot.send_message(
+            cb.from_user.id, data.get("text", ""), disable_web_page_preview=True
+        )
         await cb.answer("Тест отправлен вам ✅")
     except Exception:
         logger.exception("Test send failed")
@@ -343,7 +355,11 @@ async def cb_bc_test(cb: CallbackQuery, state: FSMContext, bot: Bot) -> None:
 
 
 @admin_router.callback_query(F.data == "bc:cancel")
-async def cb_bc_cancel(cb: CallbackQuery, state: FSMContext) -> None:
+async def cb_bc_cancel(
+    cb: CallbackQuery, state: FSMContext, session: AsyncSession
+) -> None:
+    if not await _require_auth(cb, state, session):
+        return
     await state.clear()
     await _edit_or_send(cb, "Рассылка отменена.\n\nГлавное меню:", main_menu_kb())
     await cb.answer()
@@ -351,37 +367,32 @@ async def cb_bc_cancel(cb: CallbackQuery, state: FSMContext) -> None:
 
 @admin_router.callback_query(F.data == "bc:send", BroadcastFlow.confirm)
 async def cb_bc_send(
-    cb: CallbackQuery, state: FSMContext, registry: "BotRegistry", bot: Bot
+    cb: CallbackQuery,
+    state: FSMContext,
+    session: AsyncSession,
 ) -> None:
-    if not await _require_auth(cb, state):
+    if not await _require_auth(cb, state, session):
         return
     data = await state.get_data()
     audience = Audience(data["audience"])
     text = data.get("text", "")
     limit_per_language = int(data["limit_per_language"])
-    await state.clear()
-    await _edit_or_send(cb, "📣 Рассылка запущена. Отчёт придёт по завершении.")
-    await cb.answer()
-
     admin_chat = cb.from_user.id
-
-    async def _job() -> None:
-        try:
-            report = await broadcast.run(
-                registry.bot_for,
-                audience,
-                text,
-                limit_per_language=limit_per_language,
-            )
-            await bot.send_message(admin_chat, _format_report(report, audience))
-            await _send_report_log(bot, admin_chat, report)
-        except Exception:
-            logger.exception("Broadcast job failed")
-            await bot.send_message(admin_chat, "❌ Рассылка завершилась с ошибкой.")
-
-    task = asyncio.create_task(_job())
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    job = await broadcast.enqueue_job(
+        session,
+        audience,
+        text,
+        admin_chat_id=admin_chat,
+        limit_per_language=limit_per_language,
+    )
+    await state.clear()
+    await _edit_or_send(
+        cb,
+        "📣 Рассылка поставлена в очередь.\n"
+        f"ID задания: {job.id}\n\n"
+        "Отчёт придёт по завершении.",
+    )
+    await cb.answer()
 
 
 async def _send_report_log(
@@ -414,11 +425,13 @@ def _format_report(report: broadcast.BroadcastReport, audience: Audience) -> str
     ]
     if report.limit_per_language:
         lines.append(f"Лимит: {report.limit_per_language} на язык")
-    lines.extend([
-        f"Доставлено: {report.delivered}",
-        f"Не доставлено: {report.failed}",
-        f"Заблокировали бота: {report.blocked}",
-    ])
+    lines.extend(
+        [
+            f"Доставлено: {report.delivered}",
+            f"Не доставлено: {report.failed}",
+            f"Заблокировали бота: {report.blocked}",
+        ]
+    )
     if report.skipped:
         skipped_langs = ", ".join(l.value for l in report.skipped_languages)
         lines.append(f"Пропущено (бот не запущен — {skipped_langs}): {report.skipped}")
@@ -429,23 +442,33 @@ def _format_report(report: broadcast.BroadcastReport, audience: Audience) -> str
 # Links editing
 # --------------------------------------------------------------------------- #
 @admin_router.callback_query(F.data == "menu:links")
-async def cb_links(cb: CallbackQuery, state: FSMContext) -> None:
-    if not await _require_auth(cb, state):
+async def cb_links(
+    cb: CallbackQuery, state: FSMContext, session: AsyncSession
+) -> None:
+    if not await _require_auth(cb, state, session):
         return
     await state.clear()
-    await _edit_or_send(cb, "🔗 Выберите язык для редактирования ссылок:", language_kb("links"))
+    await _edit_or_send(
+        cb, "🔗 Выберите язык для редактирования ссылок:", language_kb("links")
+    )
     await cb.answer()
 
 
 @admin_router.callback_query(F.data.startswith("links:lang:"))
-async def cb_links_lang(cb: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
-    if not await _require_auth(cb, state):
+async def cb_links_lang(
+    cb: CallbackQuery, state: FSMContext, session: AsyncSession
+) -> None:
+    if not await _require_auth(cb, state, session):
         return
     language = Language(cb.data.split(":")[2])
     link = await session.get(Link, language)
     kb = InlineKeyboardBuilder()
-    kb.button(text="✏️ ChatGPT", callback_data=f"links:field:{language.value}:gpt_link")
-    kb.button(text="✏️ Gemini", callback_data=f"links:field:{language.value}:gemini_link")
+    kb.button(
+        text="✏️ ChatGPT", callback_data=f"links:field:{language.value}:gpt_link"
+    )
+    kb.button(
+        text="✏️ Gemini", callback_data=f"links:field:{language.value}:gemini_link"
+    )
     kb.button(
         text="✏️ Claude Skills",
         callback_data=f"links:field:{language.value}:claude_skills_link",
@@ -463,8 +486,10 @@ async def cb_links_lang(cb: CallbackQuery, state: FSMContext, session: AsyncSess
 
 
 @admin_router.callback_query(F.data.startswith("links:field:"))
-async def cb_links_field(cb: CallbackQuery, state: FSMContext) -> None:
-    if not await _require_auth(cb, state):
+async def cb_links_field(
+    cb: CallbackQuery, state: FSMContext, session: AsyncSession
+) -> None:
+    if not await _require_auth(cb, state, session):
         return
     _, _, lang_value, field = cb.data.split(":")
     await state.update_data(edit_lang=lang_value, edit_field=field)
@@ -479,7 +504,7 @@ async def cb_links_field(cb: CallbackQuery, state: FSMContext) -> None:
 
 @admin_router.message(EditLink.waiting_value)
 async def links_receive_value(message: Message, state: FSMContext, session: AsyncSession) -> None:
-    if not await _require_auth(message, state):
+    if not await _require_auth(message, state, session):
         return
     data = await state.get_data()
     language = Language(data["edit_lang"])
@@ -498,8 +523,10 @@ async def links_receive_value(message: Message, state: FSMContext, session: Asyn
 # Texts editing
 # --------------------------------------------------------------------------- #
 @admin_router.callback_query(F.data == "menu:texts")
-async def cb_texts(cb: CallbackQuery, state: FSMContext) -> None:
-    if not await _require_auth(cb, state):
+async def cb_texts(
+    cb: CallbackQuery, state: FSMContext, session: AsyncSession
+) -> None:
+    if not await _require_auth(cb, state, session):
         return
     await state.clear()
     await _edit_or_send(cb, "📝 Выберите язык для редактирования текстов:", language_kb("texts"))
@@ -507,8 +534,10 @@ async def cb_texts(cb: CallbackQuery, state: FSMContext) -> None:
 
 
 @admin_router.callback_query(F.data.startswith("texts:lang:"))
-async def cb_texts_lang(cb: CallbackQuery, state: FSMContext) -> None:
-    if not await _require_auth(cb, state):
+async def cb_texts_lang(
+    cb: CallbackQuery, state: FSMContext, session: AsyncSession
+) -> None:
+    if not await _require_auth(cb, state, session):
         return
     language = Language(cb.data.split(":")[2])
     kb = InlineKeyboardBuilder()
@@ -516,13 +545,17 @@ async def cb_texts_lang(cb: CallbackQuery, state: FSMContext) -> None:
         kb.button(text=label, callback_data=f"texts:field:{language.value}:{field}")
     kb.button(text="🏠 Меню", callback_data="menu:home")
     kb.adjust(1)
-    await _edit_or_send(cb, f"📝 Тексты ({language.value}) — выберите что редактировать:", kb.as_markup())
+    await _edit_or_send(
+        cb,
+        f"📝 Тексты ({language.value}) — выберите что редактировать:",
+        kb.as_markup(),
+    )
     await cb.answer()
 
 
 @admin_router.callback_query(F.data.startswith("texts:field:"))
 async def cb_texts_field(cb: CallbackQuery, state: FSMContext, session: AsyncSession) -> None:
-    if not await _require_auth(cb, state):
+    if not await _require_auth(cb, state, session):
         return
     _, _, lang_value, field = cb.data.split(":")
     language = Language(lang_value)
@@ -532,7 +565,8 @@ async def cb_texts_field(cb: CallbackQuery, state: FSMContext, session: AsyncSes
     current = getattr(content, field, "") if content else ""
     await _edit_or_send(
         cb,
-        f"«{CONTENT_LABELS[field]}» ({lang_value})\n\nТекущее значение:\n— — —\n{current}\n— — —\n\n"
+        f"«{CONTENT_LABELS[field]}» ({lang_value})\n\n"
+        f"Текущее значение:\n— — —\n{current}\n— — —\n\n"
         "Отправьте новый текст:",
     )
     await cb.answer()
@@ -540,7 +574,7 @@ async def cb_texts_field(cb: CallbackQuery, state: FSMContext, session: AsyncSes
 
 @admin_router.message(EditContent.waiting_value)
 async def texts_receive_value(message: Message, state: FSMContext, session: AsyncSession) -> None:
-    if not await _require_auth(message, state):
+    if not await _require_auth(message, state, session):
         return
     data = await state.get_data()
     language = Language(data["edit_lang"])
@@ -561,8 +595,10 @@ async def texts_receive_value(message: Message, state: FSMContext, session: Asyn
 # Fallback
 # --------------------------------------------------------------------------- #
 @admin_router.message()
-async def fallback(message: Message, state: FSMContext) -> None:
-    if not _is_authed(message.from_user.id):
+async def fallback(
+    message: Message, state: FSMContext, session: AsyncSession
+) -> None:
+    if not await _is_authed(session, message.from_user.id):
         await state.set_state(AuthGate.waiting_password)
         await message.answer("🔒 Введите пароль для доступа к админ-панели:")
         return

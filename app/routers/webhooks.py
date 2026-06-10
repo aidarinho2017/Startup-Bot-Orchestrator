@@ -13,6 +13,7 @@ from sqlalchemy import text as sa_text
 
 from app.db.engine import get_sessionmaker
 from app.enums import Language
+from app.services import broadcast
 
 router = APIRouter()
 
@@ -30,6 +31,42 @@ async def health(request: Request) -> dict:
         "status": "ok" if db_ok else "degraded",
         "db": db_ok,
         "active_languages": [lang.value for lang in registry.public_bots],
+    }
+
+
+def _cron_authorized(
+    request: Request,
+    authorization: str | None,
+    x_cron_secret: str | None,
+) -> bool:
+    settings = request.app.state.registry.settings
+    if not settings.cron_secret:
+        return settings.app_env != "prod"
+    return (
+        authorization == f"Bearer {settings.cron_secret}"
+        or x_cron_secret == settings.cron_secret
+    )
+
+
+@router.api_route("/internal/cron/broadcasts", methods=["GET", "POST"])
+async def process_broadcast_jobs(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_cron_secret: str | None = Header(default=None),
+) -> dict:
+    if not _cron_authorized(request, authorization, x_cron_secret):
+        raise HTTPException(status_code=403, detail="Invalid cron secret")
+
+    registry = request.app.state.registry
+    results = await broadcast.process_queued_jobs(
+        registry.bot_for,
+        registry.admin_bot,
+        batch_size=registry.settings.broadcast_batch_size,
+    )
+    return {
+        "ok": True,
+        "processed_jobs": len(results),
+        "results": results,
     }
 
 

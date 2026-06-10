@@ -1,8 +1,8 @@
 """FastAPI application entry point.
 
-Lifespan: create engine, (dev) create tables, seed defaults, build the bot
-registry and set webhooks. On shutdown: delete webhooks, close bot sessions,
-dispose the engine.
+Lifespan: create engine, (dev) create tables, optionally seed defaults, and
+build the bot registry. Production webhook registration is handled by an
+explicit deployment script so serverless shutdowns cannot unregister Telegram.
 
 Run with: ``uvicorn app.main:app --host 0.0.0.0 --port 8000``
 """
@@ -47,13 +47,19 @@ async def lifespan(app: FastAPI):
             await conn.run_sync(Base.metadata.create_all)
         logger.info("Dev mode: ensured tables exist (create_all).")
 
-    async with session_scope() as session:
-        await seed_defaults(session)
-    logger.info("Default content seeded (idempotent).")
+    if settings.should_seed_on_startup:
+        async with session_scope() as session:
+            await seed_defaults(session)
+        logger.info("Default content seeded (idempotent).")
+    else:
+        logger.info("Startup seeding disabled; run python -m app.seed after migrations.")
 
     registry = BotRegistry(settings, sessionmaker)
     app.state.registry = registry
-    await registry.set_webhooks()
+    if settings.should_manage_webhooks_on_startup:
+        await registry.set_webhooks()
+    else:
+        logger.info("Startup webhook management disabled.")
     logger.info(
         "Started. Active language bots: %s",
         ", ".join(lang.value for lang in registry.public_bots) or "(none)",
@@ -62,10 +68,11 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        await registry.delete_webhooks()
+        if settings.should_manage_webhooks_on_startup:
+            await registry.delete_webhooks()
         await registry.close()
         await dispose_engine()
-        logger.info("Shutdown complete: webhooks removed, sessions closed.")
+        logger.info("Shutdown complete: sessions closed.")
 
 
 app = FastAPI(title="Startup Bot Orchestrator", lifespan=lifespan)

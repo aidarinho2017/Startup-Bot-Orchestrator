@@ -3,8 +3,7 @@
 A single ``Settings`` instance (see ``get_settings``) is the source of truth for
 which languages are *active* (have both a token and are listed in
 ACTIVE_LANGUAGES), webhook secrets, admin auth, OpenAI options and behaviour
-knobs. RU is intentionally easy to switch on later: add ``BOT_TOKEN_RU`` and put
-``RU`` in ``ACTIVE_LANGUAGES``.
+knobs.
 """
 
 from __future__ import annotations
@@ -29,7 +28,7 @@ class Settings(BaseSettings):
     # ---- Database ----
     database_url: str
 
-    # ---- Telegram bot tokens (RU optional / absent for now) ----
+    # ---- Telegram bot tokens ----
     bot_token_kz: str | None = None
     bot_token_en: str | None = None
     bot_token_ru: str | None = None
@@ -59,10 +58,15 @@ class Settings(BaseSettings):
     # ---- Behaviour ----
     long_message_threshold: int = 100
     broadcast_rate_per_sec: float = 25.0
+    broadcast_batch_size: int = 100
+    broadcast_job_lock_seconds: int = 120
 
     # ---- App ----
     app_env: str = "dev"
     log_level: str = "INFO"
+    manage_webhooks_on_startup: bool | None = None
+    seed_on_startup: bool | None = None
+    cron_secret: str | None = None
 
     # Derived, computed once in model_post_init.
     _active_langs: set[Language] = PrivateAttr(default_factory=set)
@@ -101,7 +105,8 @@ class Settings(BaseSettings):
         }
         # Fill any missing secret with a per-process random token.
         self._webhook_secrets = {
-            key: (value or _secrets.token_urlsafe(24)) for key, value in secret_map.items()
+            key: (value or _secrets.token_urlsafe(24))
+            for key, value in secret_map.items()
         }
 
     # ---- Convenience accessors ----
@@ -131,6 +136,18 @@ class Settings(BaseSettings):
     @property
     def base_url(self) -> str:
         return self.webhook_base_url.rstrip("/")
+
+    @property
+    def should_manage_webhooks_on_startup(self) -> bool:
+        if self.manage_webhooks_on_startup is not None:
+            return self.manage_webhooks_on_startup
+        return self.app_env == "dev"
+
+    @property
+    def should_seed_on_startup(self) -> bool:
+        if self.seed_on_startup is not None:
+            return self.seed_on_startup
+        return self.app_env == "dev"
 
 
 @lru_cache
