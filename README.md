@@ -82,6 +82,7 @@ WEBHOOK_SECRET_ADMIN=...
 ADMIN_IDS=...
 ADMIN_PASSWORD=...
 OPENAI_API_KEY=...
+BROADCAST_BATCH_SIZE=20
 APP_ENV=prod
 MANAGE_WEBHOOKS_ON_STARTUP=false
 SEED_ON_STARTUP=false
@@ -110,7 +111,8 @@ BROADCAST_CRON_URL=https://your-vercel-domain.vercel.app/internal/cron/broadcast
 
 The endpoint expects `Authorization: Bearer $CRON_SECRET` or
 `X-Cron-Secret: $CRON_SECRET`. You can also trigger it manually from GitHub's
-Actions tab with `workflow_dispatch`.
+Actions tab with `workflow_dispatch`. Keep `BROADCAST_BATCH_SIZE` modest on
+Vercel Hobby because the function duration is shorter than Pro.
 
 Webhook registration is explicit in production. Do not enable startup webhook
 management on Vercel, because serverless shutdowns can otherwise delete
