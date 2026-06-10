@@ -98,11 +98,19 @@ vercel deploy --prod
 python -m app.scripts.manage_webhooks set
 ```
 
-The Vercel app exposes `/internal/cron/broadcasts` for queued broadcasts. The
-included `vercel.json` runs it every 5 minutes and expects
-`Authorization: Bearer $CRON_SECRET` or `X-Cron-Secret: $CRON_SECRET`. If your
-Vercel plan does not allow frequent cron schedules, trigger the same endpoint
-from an external cron service or adjust the schedule.
+The Vercel app exposes `/internal/cron/broadcasts` for queued broadcasts. Vercel
+Hobby cannot run frequent Cron Jobs, so `.github/workflows/process-broadcast-queue.yml`
+calls that endpoint every 5 minutes through GitHub Actions instead. Add these
+GitHub repository secrets:
+
+```bash
+CRON_SECRET=... # same value as Vercel CRON_SECRET
+BROADCAST_CRON_URL=https://your-vercel-domain.vercel.app/internal/cron/broadcasts
+```
+
+The endpoint expects `Authorization: Bearer $CRON_SECRET` or
+`X-Cron-Secret: $CRON_SECRET`. You can also trigger it manually from GitHub's
+Actions tab with `workflow_dispatch`.
 
 Webhook registration is explicit in production. Do not enable startup webhook
 management on Vercel, because serverless shutdowns can otherwise delete
@@ -132,7 +140,7 @@ Open your admin bot in Telegram, send `/start`, enter `ADMIN_PASSWORD`. Menu:
 - **📊 Статистика** — total + per-language user counts.
 - **📣 Рассылка** — pick audience (All/RU/KZ/EN) → enter text → *test* (sent only
   to you) or *send* → confirmation with recipient count → delivered/failed/blocked
-  report. RU recipients are reported as *skipped* until the RU bot runs.
+  report. Queued broadcasts are processed by the GitHub Actions scheduler.
 - **🔗 Ссылки** — edit ChatGPT/Gemini/Claude resource links per language.
 - **📝 Тексты** — edit welcome / template / link-block header / GPT prompt per language.
 

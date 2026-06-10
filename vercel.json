@@ -10,11 +10,5 @@
       "source": "/(.*)",
       "destination": "/api/index.py"
     }
-  ],
-  "crons": [
-    {
-      "path": "/internal/cron/broadcasts",
-      "schedule": "*/5 * * * *"
-    }
   ]
 }

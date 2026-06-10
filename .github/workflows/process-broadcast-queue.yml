@@ -1,0 +1,20 @@
+name: Process broadcast queue
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Process queued broadcasts
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            "$BROADCAST_CRON_URL"
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          BROADCAST_CRON_URL: ${{ secrets.BROADCAST_CRON_URL }}
